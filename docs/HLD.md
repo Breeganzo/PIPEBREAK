@@ -214,7 +214,7 @@ flowchart TB
     EV["evaluate.py<br/>orchestrates model x task sweeps,<br/>writes scores after EVERY task"]
     AG["agent/runner.py<br/>the tool-calling loop"]
     GR["grading/score.py<br/>four-axis scorer"]
-    FS["Disk<br/>work/tasks/*.duckdb<br/>work/runs/MODEL/*.attempt.json<br/>results/scores_MODEL.json"]
+    FS["PostgreSQL: one database per task and per attempt<br/>Disk: work/runs/MODEL/*.attempt.json<br/>results/scores_MODEL.json"]
     API["server/main.py - FastAPI<br/>read-only"]
     UI["ui/ - React dashboard<br/>polls every 5 seconds"]
 
@@ -238,7 +238,7 @@ not a control panel, so it is safe to leave running and cannot corrupt a sweep.
 | Decision | Why | What it costs |
 |---|---|---|
 | Synthetic data | Exact ground truth, no contamination | Less messy than reality |
-| DuckDB | Zero setup, fast full rebuilds | Not a distributed warehouse |
+| PostgreSQL | Agent confined by real database roles; realistic server warehouse | Needs a running server; not a distributed warehouse |
 | Custom dbt-style runner | dbt would not install behind corporate TLS | Not a full dbt feature set |
 | Data-layer fixes only | Simple, unambiguous grading | Cannot test SQL-logic repairs |
 | Single attempt per task | Keeps a sweep to hours, not days | No variance estimate |

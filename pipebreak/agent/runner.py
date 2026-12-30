@@ -122,7 +122,7 @@ class Attempt:
 
 
 def _client() -> OpenAI:
-    return OpenAI(api_key=config.api_key(), base_url=config.GROQ_BASE_URL)
+    return OpenAI(api_key=config.api_key(), base_url=config.base_url())
 
 
 class QuotaExhausted(RuntimeError):
@@ -278,9 +278,9 @@ def _compact(messages: list[dict]) -> list[dict]:
     return out
 
 
-def run_attempt(task: Task, model: str, db: Path | None = None) -> Attempt:
+def run_attempt(task: Task, model: str, db: str | None = None) -> Attempt:
     """Run one model against one task. ``db`` must be a disposable copy."""
-    box = T.Toolbox(db=Path(db or task.db_path))
+    box = T.Toolbox(db=db or task.db)
     attempt = Attempt(task_id=task.task_id, model=model,
                       expected_action=task.expected_action)
     # Signature -> step number, so an identical repeat can be answered without

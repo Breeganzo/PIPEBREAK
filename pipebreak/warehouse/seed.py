@@ -7,14 +7,11 @@ raw layer, so realism of the *schema* matters more than realism of the values.
 
 from __future__ import annotations
 
-import shutil
-from pathlib import Path
-
-import duckdb
 import numpy as np
 import pandas as pd
 
 from pipebreak import config
+from pipebreak.warehouse import pg
 
 START = pd.Timestamp("2024-01-01")
 END = pd.Timestamp("2024-09-30")
@@ -127,12 +124,75 @@ def _shipments(rng: np.random.Generator, orders: pd.DataFrame,
     })
 
 
-def build(db_path: Path | None = None, n_orders: int = 6000) -> Path:
-    """Create a pristine warehouse. Overwrites any existing file."""
-    db_path = Path(db_path or config.CLEAN_DB)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
-        db_path.unlink()
+# Column types are declared rather than inferred. Money and measures are
+# NUMERIC, as they would be in a real warehouse: arithmetic on them is exact,
+# so a corruption that multiplies by 1000 is undone exactly by dividing by 1000
+# and grading never depends on floating-point summation order.
+SCHEMA: dict[str, list[tuple[str, str]]] = {
+    "raw_customers": [("customer_id", "BIGINT"), ("country", "TEXT"),
+                      ("signup_date", "DATE"), ("segment", "TEXT")],
+    "raw_products": [("sku", "TEXT"), ("category", "TEXT"),
+                     ("cost_usd", "NUMERIC"), ("weight_kg", "NUMERIC")],
+    "raw_orders": [("order_id", "BIGINT"), ("customer_id", "BIGINT"),
+                   ("order_ts", "TIMESTAMP"), ("status", "TEXT"),
+                   ("currency", "TEXT"), ("ship_country", "TEXT"),
+                   ("source_system", "TEXT")],
+    "raw_order_items": [("item_id", "BIGINT"), ("order_id", "BIGINT"),
+                        ("sku", "TEXT"), ("quantity", "INTEGER"),
+                        ("unit_price", "NUMERIC"), ("discount_pct", "NUMERIC")],
+    "raw_shipments": [("shipment_id", "BIGINT"), ("order_id", "BIGINT"),
+                      ("carrier", "TEXT"), ("dispatch_ts", "TIMESTAMP"),
+                      ("delivery_ts", "TIMESTAMP"), ("weight_kg", "NUMERIC"),
+                      ("cost_usd", "NUMERIC")],
+    "raw_fx_rates": [("currency", "TEXT"), ("rate_date", "DATE"),
+                     ("rate_to_usd", "NUMERIC")],
+}
+
+# Plain lookup indexes on the join keys. Deliberately not unique and not
+# primary keys: several incidents are duplicate loads, and a source system that
+# enforced uniqueness could not have produced them.
+INDEXES = [
+    ("raw_orders", "order_id"), ("raw_orders", "customer_id"),
+    ("raw_order_items", "order_id"), ("raw_order_items", "sku"),
+    ("raw_products", "sku"), ("raw_shipments", "order_id"),
+    ("raw_customers", "customer_id"),
+]
+
+
+def _cell(value, kind: str):
+    """One value in the form COPY should receive it."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    if kind == "NUMERIC":
+        # repr() is the shortest string that round-trips the float, so 12.34
+        # is loaded as exactly 12.34 rather than 12.339999999999999857...
+        return repr(float(value))
+    if kind in ("BIGINT", "INTEGER"):
+        return int(value)
+    if kind == "DATE":
+        return pd.Timestamp(value).date()
+    if kind == "TIMESTAMP":
+        return pd.Timestamp(value).to_pydatetime()
+    return str(value)
+
+
+def _load(con, table: str, df: pd.DataFrame) -> None:
+    columns = SCHEMA[table]
+    if [c for c, _ in columns] != list(df.columns):
+        raise RuntimeError(f"{table}: generator columns {list(df.columns)} do "
+                           f"not match the declared schema")
+    ddl = ", ".join(f"{name} {kind}" for name, kind in columns)
+    con.execute(f"CREATE TABLE {table} ({ddl})")
+    kinds = [kind for _, kind in columns]
+    with con.cursor() as cur:
+        with cur.copy(f"COPY {table} FROM STDIN") as copy:
+            for row in df.itertuples(index=False, name=None):
+                copy.write_row([_cell(v, k) for v, k in zip(row, kinds)])
+
+
+def build(dbname: str | None = None, n_orders: int = 6000) -> str:
+    """Create a pristine warehouse. Replaces any existing database."""
+    dbname = dbname or pg.CLEAN
 
     rng = np.random.default_rng(config.SEED)
     customers = _customers(rng, 1800)
@@ -142,21 +202,22 @@ def build(db_path: Path | None = None, n_orders: int = 6000) -> Path:
     shipments = _shipments(rng, orders, items, products)
     fx = _fx(rng)
 
-    con = duckdb.connect(str(db_path))
-    for name, df in [
-        ("raw_customers", customers), ("raw_products", products),
-        ("raw_orders", orders), ("raw_order_items", items),
-        ("raw_shipments", shipments), ("raw_fx_rates", fx),
-    ]:
-        con.register("_tmp", df)
-        con.execute(f"CREATE TABLE {name} AS SELECT * FROM _tmp")
-        con.unregister("_tmp")
-    con.close()
-    return db_path
+    pg.ensure_roles()
+    pg.create(dbname)
+    with pg.connect(dbname) as con:
+        for name, df in [
+            ("raw_customers", customers), ("raw_products", products),
+            ("raw_orders", orders), ("raw_order_items", items),
+            ("raw_shipments", shipments), ("raw_fx_rates", fx),
+        ]:
+            _load(con, name, df)
+        for table, column in INDEXES:
+            con.execute(f"CREATE INDEX {table}_{column}_idx ON {table} ({column})")
+        con.execute("ANALYZE")
+        pg.grant(con)
+    return dbname
 
 
-def copy_clean(dest: Path) -> Path:
-    """Snapshot the pristine warehouse to a task-specific database file."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(config.CLEAN_DB, dest)
-    return dest
+def copy_clean(dest: str) -> str:
+    """Clone the pristine warehouse into a task-specific database."""
+    return pg.clone(pg.CLEAN, dest)

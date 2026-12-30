@@ -720,7 +720,7 @@ export default function App() {
       </section>
 
       <footer>
-        Deterministic synthetic warehouse · DuckDB · dbt-style SQL models ·
+        Deterministic synthetic warehouse · PostgreSQL · dbt-style SQL models ·
         agents reached through Groq. Every score traces back to a full transcript
         of the queries and edits the agent made.
       </footer>

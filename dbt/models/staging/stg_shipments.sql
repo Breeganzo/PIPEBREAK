@@ -4,8 +4,10 @@ select
     carrier,
     cast(dispatch_ts as timestamp) as dispatch_ts,
     cast(delivery_ts as timestamp) as delivery_ts,
-    date_diff('hour', cast(dispatch_ts as timestamp), cast(delivery_ts as timestamp))
-        as transit_hours,
+    cast(
+        extract(epoch from cast(delivery_ts as timestamp) - cast(dispatch_ts as timestamp))
+        / 3600 as integer
+    ) as transit_hours,
     weight_kg,
     cost_usd
 from raw_shipments

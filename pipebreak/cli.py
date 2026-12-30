@@ -4,6 +4,7 @@
     python -m pipebreak tasks            list the task instances
     python -m pipebreak run MODEL...     evaluate one or more models
     python -m pipebreak report MODEL...  print the comparison table
+    python -m pipebreak clean            drop leftover run databases
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     tasks = build_all()
     print()
     validate.check_all()
-    print(f"\n{len(tasks)} tasks written to {config.TASKS_DIR}")
+    print(f"\n{len(tasks)} task databases ready on the PostgreSQL server "
+          f"({config.DB_PREFIX}_task_*)")
     return 0
 
 
@@ -64,7 +66,7 @@ def cmd_models(_: argparse.Namespace) -> int:
     """List models this API key can actually reach."""
     from openai import OpenAI
     try:
-        client = OpenAI(api_key=config.api_key(), base_url=config.GROQ_BASE_URL)
+        client = OpenAI(api_key=config.api_key(), base_url=config.base_url())
     except RuntimeError as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -85,6 +87,25 @@ def cmd_report(args: argparse.Namespace) -> int:
     print(evaluate.report(models))
     out = evaluate.write_report(models)
     print(f"\nwritten to {out}")
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    """Drop benchmark databases from the PostgreSQL server."""
+    from pipebreak.warehouse import pg
+    names = pg.list_databases("" if args.all else "run")
+    dropped = 0
+    for name in names:
+        # A run database with a live session belongs to a sweep in progress.
+        # Dropping it would kill that attempt mid-investigation.
+        if pg.in_use(name) and not args.force:
+            print(f"  skipped {name} (in use; stop the sweep or pass --force)")
+            continue
+        pg.drop(name)
+        dropped += 1
+        print(f"  dropped {name}")
+    what = "benchmark" if args.all else "leftover run"
+    print(f"{dropped} {what} database(s) removed")
     return 0
 
 
@@ -121,6 +142,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("models", help="list models this API key can reach")
     p.set_defaults(func=cmd_models)
+
+    p = sub.add_parser("clean", help="drop leftover run databases")
+    p.add_argument("--all", action="store_true",
+                   help="also drop the clean, reference and task databases")
+    p.add_argument("--force", action="store_true",
+                   help="drop databases even if a session is connected")
+    p.set_defaults(func=cmd_clean)
 
     p = sub.add_parser("validate-scoring",
                        help="attack the scorer with degenerate strategies")

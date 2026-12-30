@@ -167,8 +167,9 @@ penalising agents for a defect in the benchmark itself.
 the agent nothing to find. Task construction rejects any such instance.
 
 **Repairs must address the source.** The transformation layer is rebuilt from
-source before grading, and the write tool refuses to modify anything outside
-`raw_*`. Patching an output table directly is discarded.
+source before grading, and the agent's write tool connects as a PostgreSQL role
+that has no write privilege outside `raw_*`. Patching an output table directly
+is refused by the server, and would be discarded anyway.
 
 **Contamination-resistant by construction.** The data is generated fresh from a
 fixed seed, so it cannot have appeared in any model's training set.
@@ -227,8 +228,8 @@ fct_shipment_performance  mart_monthly_margin
 ```
 
 Models are written in dbt's `{{ ref('...') }}` convention with the usual
-staging-as-view, marts-as-table split, and run on DuckDB through a small local
-runner.
+staging-as-view, marts-as-table split, and run on PostgreSQL through a small
+local runner.
 
 > **Why not dbt itself?** `pip install dbt-core` fails behind corporate TLS
 > inspection, because one of its build dependencies downloads a wheel at install
@@ -242,7 +243,7 @@ runner.
 
 | Piece | Choice | Why |
 |---|---|---|
-| Database | DuckDB | Runs from a file, no server, fast enough to rebuild from scratch on every task |
+| Database | PostgreSQL 14+ | A real server database, so the agent is confined by database roles rather than by inspecting its SQL; each task and each attempt is its own database, cloned with `CREATE DATABASE ... TEMPLATE` |
 | Transformations | dbt-style SQL, local runner | Real-world convention without a fragile dependency |
 | Data generation | NumPy + pandas, fixed seed | Identical on every machine, no privacy concerns |
 | Agent | OpenAI-compatible tool calling via Groq | Fast and cheap; any compatible endpoint works |
@@ -260,6 +261,15 @@ python3 -m venv .venv
 
 cp .env.example .env          # then paste your Groq key into .env
 ```
+
+You also need a PostgreSQL server (14 or newer) that you can create databases
+and roles on. A default local install works with no configuration. If you would
+rather not install one, `docker compose up -d` starts a throwaway server; point
+`PIPEBREAK_PG_DSN` in `.env` at it as shown in `.env.example`.
+
+Everything the benchmark creates on that server is named `pipebreak_*`, and it
+never creates or drops anything else. `python -m pipebreak clean --all` removes
+all of it.
 
 `.env.example` is the shareable template and contains no secret. `.env` holds
 the real key and is excluded from version control. A real exported environment
@@ -303,9 +313,9 @@ Seven, deliberately few:
 |---|---|
 | `list_tables` | Every table and view with row counts |
 | `describe_table` | Columns, types, sample rows |
-| `run_sql` | Read-only query |
+| `run_sql` | Read-only query, run as a database role that holds `SELECT` and nothing else |
 | `read_model` | Read the transformation SQL |
-| `apply_fix` | Write to a source table, refuses anything outside `raw_*` |
+| `apply_fix` | Insert, update or delete rows in a source table, run as a role with no write privilege outside `raw_*` |
 | `rebuild` | Rebuild all models from source |
 | `finish` | Commit to `REPAIR` or `ESCALATE` with a root cause and rationale |
 
@@ -325,6 +335,7 @@ pipebreak/
   validate.py          benchmark validity checks
   warehouse/
     seed.py            deterministic synthetic data generator
+    pg.py              PostgreSQL connections, roles and database cloning
     transform.py       the dbt-style model runner
   corruptions/
     catalog.py         16 incidents + reference fixes

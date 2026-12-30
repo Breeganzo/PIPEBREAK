@@ -10,14 +10,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from pathlib import Path
-
-import duckdb
-
 from pipebreak import config
 from pipebreak.corruptions import CATALOG, Corruption
+from pipebreak.grading import compare
 from pipebreak.grading.compare import compare_all
-from pipebreak.warehouse import seed, transform
+from pipebreak.warehouse import pg, seed, transform
 
 
 @dataclass
@@ -28,40 +25,37 @@ class Task:
     expected_action: str
     primary_mart: str
     symptom: str
+    # Name of the PostgreSQL database holding this task's warehouse.
     db: str
     impact: dict[str, float]
     build_error: str = ""
 
-    @property
-    def db_path(self) -> Path:
-        return Path(self.db)
-
 
 def build_reference(n_orders: int = 6000) -> None:
-    """Seed the pristine warehouse and snapshot every mart."""
+    """Seed the pristine warehouse and freeze a copy of it as ground truth."""
     config.ensure_dirs()
     seed.build(n_orders=n_orders)
-    transform.build_path(config.CLEAN_DB)
-    transform.snapshot_marts(config.CLEAN_DB, config.REFERENCE)
+    transform.build_db(pg.CLEAN)
+    pg.clone(pg.CLEAN, pg.REFERENCE)
+    compare.clear_cache()
 
 
-def _apply(db: Path, corruption: Corruption) -> None:
-    con = duckdb.connect(str(db))
-    try:
+def _apply(db: str, corruption: Corruption) -> None:
+    # One session for all statements: some corruptions stage rows in a
+    # temporary table, which only lives as long as the connection.
+    with pg.connect(db) as con:
         for stmt in corruption.sql:
             con.execute(stmt)
-    finally:
-        con.close()
 
 
 def build_task(corruption: Corruption) -> Task:
-    db = config.TASKS_DIR / f"{corruption.id}.duckdb"
+    db = pg.db_name("task", corruption.id)
     seed.copy_clean(db)
     _apply(db, corruption)
 
     build_error = ""
     try:
-        transform.build_path(db)
+        transform.build_db(db)
     except transform.BuildError as exc:
         build_error = str(exc)
 
@@ -74,7 +68,7 @@ def build_task(corruption: Corruption) -> Task:
         expected_action=corruption.expected_action,
         primary_mart=corruption.primary_mart,
         symptom=corruption.symptom,
-        db=db.as_posix(),
+        db=db,
         impact=impact,
         build_error=build_error,
     )
@@ -83,10 +77,12 @@ def build_task(corruption: Corruption) -> Task:
 def build_all(verbose: bool = True) -> list[Task]:
     config.ensure_dirs()
 
-    # Self-test. If the pristine warehouse does not reproduce its own reference
-    # snapshot exactly, every downstream measurement is meaningless - and the
-    # failure is silent, because every task then looks maximally corrupted.
-    baseline = compare_all(config.CLEAN_DB)
+    # Self-test. Rebuild the pristine warehouse and require it to reproduce the
+    # frozen reference exactly. If it does not, the build is not deterministic
+    # and every downstream measurement is meaningless - and the failure is
+    # silent, because every task then looks maximally corrupted.
+    transform.build_db(pg.CLEAN)
+    baseline = compare_all(pg.CLEAN)
     broken = {m: d for m, d in baseline.items() if not d.exact}
     if broken:
         detail = "; ".join(f"{m}: {d.error or f'jaccard={d.jaccard:.4f}'}"

@@ -1,0 +1,19 @@
+# Optional. A throwaway PostgreSQL server for the benchmark, for anyone who
+# does not already have one. Published on 5433 so it cannot collide with a
+# local server on the default port.
+#
+#   docker compose up -d
+#   echo 'PIPEBREAK_PG_DSN=postgresql://postgres:pipebreak@127.0.0.1:5433/postgres' >> .env
+#   python -m pipebreak build
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: pipebreak
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 20

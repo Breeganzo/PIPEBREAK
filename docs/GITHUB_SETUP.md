@@ -169,7 +169,7 @@ git config --global credential.helper osxkeychain
 ## Step 7, Make the front page do its job
 
 Add repository topics: `benchmark`, `llm-evaluation`, `ai-safety`
-`data-engineering`, `duckdb`, `agents`.
+`data-engineering`, `postgresql`, `agents`.
 
 Set the "About" description to the same one-liner as above. Most people decide
 whether to read a repository from that sentence and the first screen of the

@@ -2,7 +2,7 @@
 
 The model files use standard dbt syntax (``{{ ref('model') }}``) and the
 staging/marts directory convention, so they remain drop-in compatible with
-dbt-duckdb. Running them here instead removes a heavy dependency and keeps the
+dbt-postgres. Running them here instead removes a heavy dependency and keeps the
 benchmark harness hermetic and fast, which matters when every task instance
 rebuilds the warehouse from scratch.
 """
@@ -13,9 +13,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import duckdb
+import psycopg
 
 from pipebreak import config
+from pipebreak.warehouse import pg
 
 REF = re.compile(r"\{\{\s*ref\(\s*['\"]([A-Za-z0-9_]+)['\"]\s*\)\s*\}\}")
 
@@ -77,15 +78,16 @@ def compile_sql(model: Model) -> str:
     return REF.sub(lambda m: m.group(1), model.sql)
 
 
-def _drop_existing(con: duckdb.DuckDBPyConnection, name: str) -> None:
+def _drop_existing(con: psycopg.Connection, name: str) -> None:
     """Drop a relation by its actual type.
 
-    ``DROP VIEW IF EXISTS x`` raises in DuckDB when ``x`` exists as a table:
-    IF EXISTS suppresses absence, not a type mismatch. Materialisations change
-    between runs, so the catalog is consulted rather than assumed.
+    ``DROP VIEW IF EXISTS x`` raises when ``x`` exists as a table: IF EXISTS
+    suppresses absence, not a type mismatch. Materialisations change between
+    runs, so the catalog is consulted rather than assumed.
     """
     row = con.execute(
-        "SELECT table_type FROM information_schema.tables WHERE table_name = ?",
+        "SELECT table_type FROM information_schema.tables "
+        "WHERE table_schema = 'public' AND table_name = %s",
         [name],
     ).fetchone()
     if row is None:
@@ -94,38 +96,36 @@ def _drop_existing(con: duckdb.DuckDBPyConnection, name: str) -> None:
     con.execute(f"DROP {kind} IF EXISTS {name}")
 
 
-def build(con: duckdb.DuckDBPyConnection,
+def build(con: psycopg.Connection,
           models: dict[str, Model] | None = None) -> list[str]:
-    """Materialise every model in dependency order. Returns models built."""
+    """Materialise every model in dependency order. Returns models built.
+
+    Staging views are dropped first, in reverse order, because PostgreSQL will
+    not drop a relation that a view still depends on.
+    """
     models = models if models is not None else load_models()
+    ordered = _order(models)
     built: list[str] = []
-    for model in _order(models):
+    try:
+        for model in reversed(ordered):
+            _drop_existing(con, model.name)
+    except Exception as exc:  # noqa: BLE001
+        raise BuildError(model.name, str(exc).strip()) from exc
+    for model in ordered:
         sql = compile_sql(model)
         kind = "VIEW" if model.materialization == "view" else "TABLE"
         try:
-            _drop_existing(con, model.name)
             con.execute(f"CREATE {kind} {model.name} AS {sql}")
         except Exception as exc:  # noqa: BLE001 - surfaced verbatim to the agent
             raise BuildError(model.name, str(exc).strip()) from exc
         built.append(model.name)
+    # New relations start with no privileges, so the agent roles are re-granted
+    # after every build.
+    pg.grant(con)
     return built
 
 
-def build_path(db_path: Path) -> list[str]:
-    con = duckdb.connect(str(db_path))
-    try:
+def build_db(dbname: str) -> list[str]:
+    """Rebuild every model in one database, as the owning identity."""
+    with pg.connect(dbname) as con:
         return build(con)
-    finally:
-        con.close()
-
-
-def snapshot_marts(db_path: Path, dest: Path) -> None:
-    """Write each mart to parquet so it can be compared byte-for-byte later."""
-    dest.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(db_path), read_only=True)
-    try:
-        for mart in config.MARTS:
-            out = (dest / f"{mart}.parquet").as_posix()
-            con.execute(f"COPY (SELECT * FROM {mart}) TO '{out}' (FORMAT PARQUET)")
-    finally:
-        con.close()

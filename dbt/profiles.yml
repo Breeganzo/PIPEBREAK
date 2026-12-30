@@ -2,6 +2,11 @@ pipebreak:
   target: dev
   outputs:
     dev:
-      type: duckdb
-      path: "{{ env_var('PIPEBREAK_DB') }}"
+      type: postgres
+      host: "{{ env_var('PIPEBREAK_PG_HOST', '127.0.0.1') }}"
+      port: 5432
+      user: "{{ env_var('PIPEBREAK_PG_USER') }}"
+      password: "{{ env_var('PIPEBREAK_PG_PASSWORD', '') }}"
+      dbname: "{{ env_var('PIPEBREAK_DB') }}"
+      schema: public
       threads: 4

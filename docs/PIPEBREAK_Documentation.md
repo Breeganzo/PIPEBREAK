@@ -289,7 +289,7 @@ flowchart TB
     EV["evaluate.py<br/>orchestrates model x task sweeps,<br/>writes scores after EVERY task"]
     AG["agent/runner.py<br/>the tool-calling loop"]
     GR["grading/score.py<br/>four-axis scorer"]
-    FS["Disk<br/>work/tasks/*.duckdb<br/>work/runs/MODEL/*.attempt.json<br/>results/scores_MODEL.json"]
+    FS["PostgreSQL: one database per task and per attempt<br/>Disk: work/runs/MODEL/*.attempt.json<br/>results/scores_MODEL.json"]
     API["server/main.py - FastAPI<br/>read-only"]
     UI["ui/ - React dashboard<br/>polls every 5 seconds"]
 
@@ -332,7 +332,7 @@ toward caution would reduce the judgment axis to a measure of prompt compliance.
 
 | Layer | Choice | Why this one |
 |---|---|---|
-| Warehouse | DuckDB | File-based, zero setup, fast enough to rebuild from scratch on every task |
+| Warehouse | PostgreSQL 14+ | Agent confined by database roles; one database per task and per attempt, cloned from a template |
 | Transformations | dbt-style SQL, local runner | Real-world convention without a fragile dependency |
 | Data generation | NumPy + pandas, fixed seed | Byte-identical on any machine; no privacy or licensing issues |
 | Agent interface | OpenAI-compatible tool calling | Provider-portable; only the base URL is vendor-specific |
@@ -365,7 +365,7 @@ python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 ```
 
-**Why a virtual environment:** the benchmark pins DuckDB and pandas versions that
+**Why a virtual environment:** the benchmark depends on psycopg and pandas versions that
 affect numeric output. A shared interpreter risks silently different results.
 
 ### 9.2 Configure credentials

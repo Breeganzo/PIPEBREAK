@@ -14,15 +14,10 @@ The reference fixes live in the catalogue and are never shown to the agent.
 
 from __future__ import annotations
 
-import shutil
-
-import duckdb
-
-from pipebreak import config
 from pipebreak.corruptions import REPAIRABLE
 from pipebreak.grading.compare import compare_all
 from pipebreak.tasks.build import load_tasks
-from pipebreak.warehouse import transform
+from pipebreak.warehouse import pg, transform
 
 WORKDIR = "validate"
 
@@ -41,24 +36,20 @@ def check_solvable(verbose: bool = True) -> list[str]:
             failures.append(f"{corruption.id}: no reference fix defined")
             continue
 
-        db = config.RUNS_DIR / WORKDIR / f"{corruption.id}.duckdb"
-        db.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(task.db_path, db)
-
-        con = duckdb.connect(str(db))
+        db = pg.clone(task.db, pg.db_name("run", WORKDIR, corruption.id))
         try:
-            for stmt in corruption.repair_sql:
-                con.execute(stmt)
+            with pg.connect(db) as con:
+                for stmt in corruption.repair_sql:
+                    con.execute(stmt)
+            try:
+                transform.build_db(db)
+            except transform.BuildError as exc:
+                failures.append(
+                    f"{corruption.id}: reference fix breaks the build: {exc}")
+                continue
+            diffs = compare_all(db)
         finally:
-            con.close()
-
-        try:
-            transform.build_path(db)
-        except transform.BuildError as exc:
-            failures.append(f"{corruption.id}: reference fix breaks the build: {exc}")
-            continue
-
-        diffs = compare_all(db)
+            pg.drop(db)
         off = [m for m, d in diffs.items() if not d.exact]
         if verbose:
             detail = "exact" if not off else "NOT EXACT: " + ", ".join(

@@ -1,7 +1,7 @@
 -- The executive-facing model. This is usually where a data steward first
 -- notices that something upstream has gone wrong.
 select
-    date_trunc('month', cast(order_date as date)) as month,
+    cast(date_trunc('month', order_date) as date) as month,
     round(sum(revenue_usd), 2)                    as revenue_usd,
     round(sum(cogs_usd), 2)                       as cogs_usd,
     round(

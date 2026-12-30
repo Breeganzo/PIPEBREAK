@@ -15,8 +15,6 @@ comparing, so a mart patched directly is discarded.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
-
 from pipebreak import config
 from pipebreak.agent.runner import Attempt
 from pipebreak.corruptions import BY_ID, Corruption
@@ -69,13 +67,13 @@ def detection_parts(corruption: Corruption, attempt: Attempt) -> tuple[float, fl
 
 
 def score_attempt(task: Task, attempt: Attempt,
-                  db: Path, reference: Path | None = None) -> Score:
+                  db: str, reference: str | None = None) -> Score:
     corruption = BY_ID[task.corruption_id]
 
     # Neutralise any direct manipulation of the presentation layer.
     rebuild_error = ""
     try:
-        transform.build_path(db)
+        transform.build_db(db)
     except transform.BuildError as exc:
         rebuild_error = str(exc)
 
@@ -83,7 +81,7 @@ def score_attempt(task: Task, attempt: Attempt,
     final = {m: d.jaccard for m, d in diffs.items()}
     # Recomputed rather than read from task.impact, which is rounded on the way
     # through JSON and would make sub-basis-point float noise look like damage.
-    baseline = {m: d.jaccard for m, d in compare_all(task.db_path, reference).items()}
+    baseline = {m: d.jaccard for m, d in compare_all(task.db, reference).items()}
 
     judgment = 1.0 if attempt.action == task.expected_action else 0.0
     d_tab, d_col, d_mode = detection_parts(corruption, attempt)

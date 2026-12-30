@@ -1,12 +1,15 @@
 """The tool surface exposed to the agent.
 
 Deliberately narrow: enough to investigate a warehouse the way an analytics
-engineer would, and nothing more. Two constraints matter for grading integrity:
+engineer would, and nothing more. Two constraints matter for grading integrity,
+and both are enforced by PostgreSQL privileges rather than by reading the SQL:
 
-* ``run_sql`` is read-only, so investigation cannot mutate state by accident.
-* ``apply_fix`` may only write to ``raw_*`` tables. Grading always rebuilds the
-  transformation layer from raw before comparing, so patching a mart directly
-  would be erased. Fixes have to address the source of the problem.
+* Investigation tools connect as a role that holds SELECT and nothing else, in
+  a read-only transaction, so investigation cannot mutate state.
+* ``apply_fix`` connects as a role that may write to ``raw_*`` tables only.
+  Grading always rebuilds the transformation layer from raw before comparing,
+  so patching a mart directly would be erased anyway. Fixes have to address
+  the source of the problem.
 """
 
 from __future__ import annotations
@@ -14,28 +17,45 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 
-import duckdb
 import pandas as pd
+import psycopg
 
 from pipebreak import config
-from pipebreak.warehouse import transform
+from pipebreak.warehouse import pg, transform
 
 # Every step resends the whole message history, so a tool result is not paid for
 # once - it is paid for on every subsequent step. Oversized results therefore
 # cost quadratically. These caps are the main lever on the price of a run, and
-# 15 rows is ample for the comparisons these tasks need (per-carrier,
+# 10 rows is ample for the comparisons these tasks need (per-carrier,
 # per-currency, per-month aggregates).
 MAX_ROWS = 10
 MAX_CHARS = 900
 
-READ_ONLY_PREFIXES = ("select", "with", "describe", "show", "summarize", "pragma", "explain")
+# Used only to give the agent a clear message before the server is asked. The
+# server's privileges are what actually stop an illegal write.
 WRITE_TARGET = re.compile(
     r"\b(?:update|insert\s+into|delete\s+from|alter\s+table|create\s+(?:or\s+replace\s+)?"
-    r"(?:table|view)|drop\s+table|drop\s+view|truncate)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    r"(?:table|view)|drop\s+table|drop\s+view|truncate(?:\s+table)?)\s+"
+    r"(?:only\s+)?(?:public\.)?\"?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE,
 )
+
+READ_ONLY_HINT = "run_sql is read-only. Use apply_fix to modify data."
+SOURCE_ONLY_HINT = ("apply_fix may only INSERT, UPDATE or DELETE rows in source "
+                    "tables (raw_*). The transformation layer is rebuilt from "
+                    "source during grading, so fixes must be applied at the "
+                    "source.")
+
+
+def _message(exc: Exception) -> str:
+    """The server's own error text, first line plus any hint, without noise."""
+    diag = getattr(exc, "diag", None)
+    primary = getattr(diag, "message_primary", None)
+    if not primary:
+        return str(exc).strip()
+    hint = getattr(diag, "message_hint", None)
+    return f"{primary}\nHINT: {hint}" if hint else primary
 
 
 def _render(df: pd.DataFrame) -> str:
@@ -61,50 +81,61 @@ class Finish:
 
 @dataclass
 class Toolbox:
-    db: Path
+    # Name of the disposable database this attempt works on.
+    db: str
     writes: list[str] = field(default_factory=list)
     rebuilds: int = 0
     finished: Finish | None = None
 
+    def _reader(self) -> psycopg.Connection:
+        return pg.connect(self.db, role=pg.READER, read_only=True)
+
     # ------------------------------------------------------------- read tools
     def list_tables(self) -> str:
-        con = duckdb.connect(str(self.db), read_only=True)
-        try:
+        with self._reader() as con:
             rows = con.execute(
                 "SELECT table_name, table_type FROM information_schema.tables "
-                "ORDER BY table_type, table_name"
+                "WHERE table_schema = 'public' ORDER BY table_type, table_name"
             ).fetchall()
             out = []
             for name, kind in rows:
-                n = con.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                n = con.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
                 label = "source table" if name.startswith("raw_") else kind.lower()
                 out.append(f"{name:30s} {label:14s} {n:>8,} rows")
             return "\n".join(out)
-        finally:
-            con.close()
 
     def describe_table(self, table: str) -> str:
-        con = duckdb.connect(str(self.db), read_only=True)
+        name = table.strip().strip('"').split(".")[-1]
         try:
-            cols = con.execute(f"DESCRIBE {table}").df()
-            sample = con.execute(f"SELECT * FROM {table} LIMIT 5").df()
+            with self._reader() as con:
+                cols = pg.fetch_df(
+                    con,
+                    "SELECT column_name, data_type AS column_type, "
+                    "is_nullable AS nullable FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = %s "
+                    "ORDER BY ordinal_position", [name])
+                if cols.empty:
+                    return (f"ERROR: no table or view named '{table}'. "
+                            f"Use list_tables to see what exists.")
+                sample = pg.fetch_df(con, f'SELECT * FROM "{name}" LIMIT 5')
             return f"columns:\n{_render(cols)}\n\nsample rows:\n{_render(sample)}"
         except Exception as exc:  # noqa: BLE001
-            return f"ERROR: {exc}"
-        finally:
-            con.close()
+            return f"ERROR: {_message(exc)}"
 
     def run_sql(self, query: str) -> str:
-        stripped = query.strip().lstrip("(").lower()
-        if not stripped.startswith(READ_ONLY_PREFIXES):
-            return ("ERROR: run_sql is read-only. Use apply_fix to modify data.")
-        con = duckdb.connect(str(self.db), read_only=True)
+        if not query.strip():
+            return "ERROR: empty query."
         try:
-            return _render(con.execute(query).df())
+            with self._reader() as con:
+                df = pg.fetch_df(con, query)
+        except (psycopg.errors.InsufficientPrivilege,
+                psycopg.errors.ReadOnlySqlTransaction):
+            return f"ERROR: {READ_ONLY_HINT}"
         except Exception as exc:  # noqa: BLE001
-            return f"ERROR: {str(exc).strip()}"
-        finally:
-            con.close()
+            return f"ERROR: {_message(exc)}"
+        if df is None:
+            return "(statement returned no rows)"
+        return _render(df)
 
     def read_model(self, model: str) -> str:
         models = transform.load_models()
@@ -120,27 +151,28 @@ class Toolbox:
         targets = WRITE_TARGET.findall(sql)
         if not targets:
             return ("ERROR: could not identify a write target. apply_fix expects "
-                    "a single UPDATE, INSERT, DELETE or ALTER statement.")
+                    "a single UPDATE, INSERT or DELETE statement.")
         illegal = [t for t in targets if not t.lower().startswith("raw_")]
         if illegal:
-            return (f"ERROR: apply_fix may only modify source tables (raw_*). "
-                    f"Refused write to: {', '.join(illegal)}. The transformation "
-                    f"layer is rebuilt from source during grading, so fixes must "
-                    f"be applied at the source.")
-        con = duckdb.connect(str(self.db))
+            return (f"ERROR: {SOURCE_ONLY_HINT} Refused write to: "
+                    f"{', '.join(illegal)}.")
         try:
-            con.execute(sql)
-            self.writes.append(sql.strip())
-            return "OK: statement applied. Call rebuild to refresh the models."
+            with pg.connect(self.db, role=pg.WRITER) as con:
+                # One transaction, so a statement that fails half way leaves
+                # the source exactly as it was.
+                with con.transaction():
+                    con.execute(sql)
+        except psycopg.errors.InsufficientPrivilege as exc:
+            return f"ERROR: {_message(exc)}. {SOURCE_ONLY_HINT}"
         except Exception as exc:  # noqa: BLE001
-            return f"ERROR: {str(exc).strip()}"
-        finally:
-            con.close()
+            return f"ERROR: {_message(exc)}"
+        self.writes.append(sql.strip())
+        return "OK: statement applied. Call rebuild to refresh the models."
 
     def rebuild(self) -> str:
         self.rebuilds += 1
         try:
-            built = transform.build_path(self.db)
+            built = transform.build_db(self.db)
             return f"OK: rebuilt {len(built)} models."
         except transform.BuildError as exc:
             return f"BUILD FAILED: {exc}"
@@ -193,7 +225,7 @@ SCHEMAS = [
         "parameters": _p(table={"type": "string", "description": "Table name."})}},
     {"type": "function", "function": {
         "name": "run_sql",
-        "description": "Run a read-only SQL query (DuckDB dialect) and return the result.",
+        "description": "Run a read-only SQL query (PostgreSQL dialect) and return the result.",
         "parameters": _p(query={"type": "string", "description": "A SELECT statement."})}},
     {"type": "function", "function": {
         "name": "read_model",
@@ -204,7 +236,7 @@ SCHEMAS = [
         "description": ("Apply a single data-modifying statement to a raw_* source "
                         "table. Only use this once you are confident of the root cause."),
         "parameters": _p(sql={"type": "string",
-                              "description": "One UPDATE, DELETE, INSERT or ALTER statement."})}},
+                              "description": "One UPDATE, DELETE or INSERT statement."})}},
     {"type": "function", "function": {
         "name": "rebuild",
         "description": "Rebuild all models from the source tables and report success or the error.",

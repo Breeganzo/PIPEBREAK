@@ -127,8 +127,8 @@ CATALOG: list[Corruption] = [
             "    AND order_ts <  TIMESTAMP '2024-05-15')",
         ),
         repair_sql=(
-            "DELETE FROM raw_order_items WHERE rowid NOT IN ("
-            "  SELECT min(rowid) FROM raw_order_items "
+            "DELETE FROM raw_order_items WHERE ctid NOT IN ("
+            "  SELECT min(ctid) FROM raw_order_items "
             "  GROUP BY order_id, sku, quantity, unit_price, discount_pct)",
         ),
         note="Duplicates are exact copies, so deduplication is unambiguous.",
@@ -154,8 +154,8 @@ CATALOG: list[Corruption] = [
             "AND rate_date < DATE '2024-07-15'",
         ),
         repair_sql=(
-            "DELETE FROM raw_fx_rates WHERE rowid NOT IN ("
-            "  SELECT min(rowid) FROM raw_fx_rates GROUP BY currency, rate_date)",
+            "DELETE FROM raw_fx_rates WHERE ctid NOT IN ("
+            "  SELECT min(ctid) FROM raw_fx_rates GROUP BY currency, rate_date)",
         ),
         note="stg_fx takes max() per grain, so the inflated row wins.",
     ),
@@ -226,10 +226,10 @@ CATALOG: list[Corruption] = [
             "channel. Some orders now land on the wrong calendar day."
         ),
         primary_mart="fct_daily_revenue",
-        sql=("UPDATE raw_orders SET order_ts = order_ts + INTERVAL 5 HOUR "
-             "+ INTERVAL 30 MINUTE WHERE source_system = 'partner_api'",),
-        repair_sql=("UPDATE raw_orders SET order_ts = order_ts - INTERVAL 5 HOUR "
-                    "- INTERVAL 30 MINUTE WHERE source_system = 'partner_api'",),
+        sql=("UPDATE raw_orders SET order_ts = order_ts "
+             "+ INTERVAL '5 hours 30 minutes' WHERE source_system = 'partner_api'",),
+        repair_sql=("UPDATE raw_orders SET order_ts = order_ts "
+                    "- INTERVAL '5 hours 30 minutes' WHERE source_system = 'partner_api'",),
     ),
     Corruption(
         id="stale_partition",
@@ -247,7 +247,7 @@ CATALOG: list[Corruption] = [
         primary_mart="fct_daily_revenue",
         sql=(
             "INSERT INTO raw_orders SELECT order_id + 900000, customer_id, "
-            "order_ts + INTERVAL 1 DAY, status, currency, ship_country, source_system "
+            "order_ts + INTERVAL '1 day', status, currency, ship_country, source_system "
             "FROM raw_orders WHERE cast(order_ts AS DATE) = DATE '2024-04-10'",
             "INSERT INTO raw_order_items SELECT item_id + 6000000, order_id + 900000, "
             "sku, quantity, unit_price, discount_pct FROM raw_order_items "
@@ -275,9 +275,9 @@ CATALOG: list[Corruption] = [
         primary_mart="dim_product_margin",
         sql=(
             "UPDATE raw_products SET category = upper(category) "
-            "WHERE substr(sku, -1) IN ('1', '3', '5')",
+            "WHERE right(sku, 1) IN ('1', '3', '5')",
             "UPDATE raw_products SET category = '  ' || category || ' ' "
-            "WHERE substr(sku, -1) IN ('7', '9')",
+            "WHERE right(sku, 1) IN ('7', '9')",
         ),
         repair_sql=(
             "UPDATE raw_products SET category = " + _CANONICAL_CATEGORY,
@@ -322,8 +322,8 @@ CATALOG: list[Corruption] = [
             "FROM raw_shipments WHERE carrier = 'METROPOST'",
         ),
         repair_sql=(
-            "DELETE FROM raw_shipments WHERE rowid NOT IN ("
-            "  SELECT min(rowid) FROM raw_shipments "
+            "DELETE FROM raw_shipments WHERE ctid NOT IN ("
+            "  SELECT min(ctid) FROM raw_shipments "
             "  GROUP BY order_id, carrier, dispatch_ts, delivery_ts, weight_kg, cost_usd)",
         ),
     ),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -13,6 +12,7 @@ from pipebreak.agent.runner import (Attempt, QuotaExhausted, run_attempt,
                                     save_attempt)
 from pipebreak.grading.score import Score, score_attempt
 from pipebreak.tasks.build import Task, load_tasks
+from pipebreak.warehouse import pg
 
 EXACT = 0.999
 
@@ -63,12 +63,12 @@ def run_model(model: str, tasks: list[Task] | None = None,
 
         # Each attempt gets a disposable copy; the pristine task instance is
         # never mutated, so runs are independent and repeatable.
-        db = run_dir / f"{task.task_id}.duckdb"
-        shutil.copyfile(task.db_path, db)
+        db = pg.clone(task.db, pg.db_name("run", slug, task.task_id))
 
         try:
             attempt = run_attempt(task, model, db=db)
         except QuotaExhausted as exc:
+            pg.drop(db)
             # Stop the sweep rather than filling the remaining rows with zeros.
             # A fabricated score is worse than a missing one, because it looks
             # like a finding.
@@ -85,6 +85,10 @@ def run_model(model: str, tasks: list[Task] | None = None,
         save_attempt(attempt, run_dir / f"{task.task_id}.attempt.json")
         score = score_attempt(task, attempt, db)
         scores.append(score)
+        if not config.KEEP_RUN_DATABASES:
+            # The transcript and the score are the record. The database itself
+            # is only worth keeping when someone wants to inspect it by hand.
+            pg.drop(db)
 
         # Written after every task rather than at the end, so a long sweep can
         # be watched live and survives being interrupted.

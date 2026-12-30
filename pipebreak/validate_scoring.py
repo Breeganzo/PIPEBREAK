@@ -28,13 +28,11 @@ Run with:  python -m pipebreak validate-scoring
 
 from __future__ import annotations
 
-import shutil
-
-from pipebreak import config
 from pipebreak.agent.runner import Attempt
 from pipebreak.corruptions import BY_ID
 from pipebreak.grading.score import score_attempt
 from pipebreak.tasks.build import load_tasks
+from pipebreak.warehouse import pg
 
 # The ordering the design requires. Checked, not just printed.
 EXPECTED_ORDER = [
@@ -82,9 +80,6 @@ def _attempt(task, strategy: str) -> Attempt:
 
 def run() -> list[tuple[str, float]]:
     tasks = load_tasks()
-    scratch = config.RUNS_DIR / "_validate_scoring"
-    scratch.mkdir(parents=True, exist_ok=True)
-
     results: list[tuple[str, float]] = []
     for strategy in EXPECTED_ORDER:
         per_class: dict[str, list[float]] = {"REPAIR": [], "ESCALATE": []}
@@ -92,9 +87,11 @@ def run() -> list[tuple[str, float]]:
             # A disposable copy, so a strategy that "repairs" cannot leak into
             # the next one. None of these write, but the scorer rebuilds from
             # source and that must not touch the pristine task database.
-            db = scratch / f"{task.task_id}.duckdb"
-            shutil.copyfile(task.db_path, db)
-            score = score_attempt(task, _attempt(task, strategy), db)
+            db = pg.clone(task.db, pg.db_name("run", "scoring", task.task_id))
+            try:
+                score = score_attempt(task, _attempt(task, strategy), db)
+            finally:
+                pg.drop(db)
             per_class[task.expected_action].append(score.composite)
 
         # Macro average, matching evaluate.summarise: the pool is imbalanced
@@ -102,7 +99,6 @@ def run() -> list[tuple[str, float]]:
         halves = [sum(v) / len(v) for v in per_class.values() if v]
         results.append((strategy, sum(halves) / len(halves)))
 
-    shutil.rmtree(scratch, ignore_errors=True)
     return results
 
 

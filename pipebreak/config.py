@@ -42,10 +42,30 @@ DBT_DIR = ROOT / "dbt"
 WORK = ROOT / "work"
 RESULTS = ROOT / "results"
 
-CLEAN_DB = WORK / "clean.duckdb"
-REFERENCE = WORK / "reference"
-TASKS_DIR = WORK / "tasks"
 RUNS_DIR = WORK / "runs"
+
+# The warehouse lives in PostgreSQL. The DSN names the server and the identity
+# that owns the benchmark databases; that identity must be able to create
+# databases and roles. With no user in the DSN, libpq uses the OS user, which is
+# what a default local install expects.
+DEFAULT_PG_DSN = "postgresql://127.0.0.1:5432/postgres"
+
+# Every database and role this benchmark creates starts with this prefix, and
+# nothing without it is ever created or dropped. Change it to keep two
+# checkouts apart on one server.
+DB_PREFIX = os.environ.get("PIPEBREAK_DB_PREFIX", "pipebreak").strip().lower() \
+    or "pipebreak"
+
+# Password for the two restricted roles the agent's SQL runs as. They can only
+# reach benchmark databases full of synthetic data, so this guards nothing
+# valuable, but it is overridable for servers that enforce a password policy.
+ROLE_PASSWORD = os.environ.get("PIPEBREAK_ROLE_PASSWORD", "pipebreak_agent")
+
+# Keep each attempt's database after grading instead of dropping it. Useful for
+# inspecting what an agent left behind; off by default because a full sweep
+# would otherwise leave dozens of databases on the server.
+KEEP_RUN_DATABASES = os.environ.get("PIPEBREAK_KEEP_RUNS", "").strip() in (
+    "1", "true", "yes")
 
 SEED = 20260922
 
@@ -87,8 +107,16 @@ AGENT_TEMPERATURE = 0.0
 REQUEST_TOKEN_BUDGET = 2600
 
 
+def base_url() -> str:
+    """The OpenAI-compatible endpoint to call. Groq unless overridden."""
+    return os.environ.get("PIPEBREAK_BASE_URL", "").strip() or GROQ_BASE_URL
+
+
 def api_key() -> str:
-    key = os.environ.get("GROQ_API_KEY", "").strip()
+    # PIPEBREAK_API_KEY goes with PIPEBREAK_BASE_URL when another provider is
+    # used; GROQ_API_KEY remains the default so existing setups keep working.
+    key = (os.environ.get("PIPEBREAK_API_KEY", "").strip()
+           or os.environ.get("GROQ_API_KEY", "").strip())
     if not key or key.startswith("your_"):
         raise RuntimeError(
             "GROQ_API_KEY is not set.\n\n"
@@ -101,6 +129,16 @@ def api_key() -> str:
     return key
 
 
+def pg_dsn() -> str:
+    return os.environ.get("PIPEBREAK_PG_DSN", "").strip() or DEFAULT_PG_DSN
+
+
+def admin_db() -> str:
+    """The maintenance database named in the DSN, used to create the others."""
+    from psycopg.conninfo import conninfo_to_dict
+    return conninfo_to_dict(pg_dsn()).get("dbname") or "postgres"
+
+
 def model_list() -> list[str]:
     """Models to evaluate, overridable from .env as a comma-separated list."""
     raw = os.environ.get("PIPEBREAK_MODELS", "").strip()
@@ -110,5 +148,5 @@ def model_list() -> list[str]:
 
 
 def ensure_dirs() -> None:
-    for d in (WORK, REFERENCE, TASKS_DIR, RUNS_DIR, RESULTS):
+    for d in (WORK, RUNS_DIR, RESULTS):
         d.mkdir(parents=True, exist_ok=True)
